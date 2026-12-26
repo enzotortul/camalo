@@ -582,7 +582,8 @@ input::placeholder,textarea::placeholder{color:#55666A;opacity:1}
   </div>
   <nav class="bnav" id="nav" aria-label="Secciones"></nav>
 </div>
-<script>window.CAMALO_CONFIG={checkout:{urlTemplate:''}};</script>
+<script>window.CAMALO_CONFIG={checkout:{urlTemplate:''},supabase:{url:'',anonKey:''}};</script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
 <script>
 /* Almacenamiento local: reemplaza la base compartida de Claude por localStorage del navegador. */
@@ -633,6 +634,101 @@ input::placeholder,textarea::placeholder{color:#55666A;opacity:1}
     import:function(file){var r=new FileReader();r.onload=function(){try{var j=JSON.parse(r.result);if(j&&j.store){localStorage.setItem(KEY,JSON.stringify(j.store));localStorage.setItem(AKEY,JSON.stringify(j.assets||{}));location.reload();}}catch(e){alert('El archivo no es válido.');}};r.readAsText(file);},
     reset:function(){if(window.confirm('¿Volver a los datos de ejemplo? Se pierden los cambios hechos en este navegador.')){try{localStorage.removeItem(KEY);localStorage.removeItem(AKEY);}catch(e){} location.reload();}}
   };
+})();
+</script>
+<script>
+/* Base compartida (Supabase). Si no hay configuración, la app sigue usando el almacenamiento local de arriba. */
+(function(){
+  var C=(window.CAMALO_CONFIG||{}).supabase||{};
+  if(!(C.url&&C.anonKey&&window.supabase&&window.supabase.createClient)) return;
+  var sb=window.supabase.createClient(C.url,C.anonKey,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:false}});
+  var store={},listeners=[],session=null,admin=false,authCbs=[],initP=null;
+  function segs(p){return p.split('/').filter(Boolean);}
+  function cl(o){return JSON.parse(JSON.stringify(o));}
+  function snapDoc(path){var v=store[path];return {id:segs(path).pop(),exists:v!==undefined,data:function(){return v===undefined?undefined:cl(v);}};}
+  function snapColl(path){
+    var n=segs(path).length+1,pre=path+'/',docs=[];
+    Object.keys(store).forEach(function(k){ if(k.indexOf(pre)===0&&segs(k).length===n) docs.push(snapDoc(k)); });
+    docs.sort(function(a,b){return a.id<b.id?-1:1;});
+    return {docs:docs,size:docs.length,empty:!docs.length};
+  }
+  function notify(){listeners.slice().forEach(function(l){try{l();}catch(e){}});}
+  function uid(){return 'd'+Date.now().toString(36)+Math.random().toString(36).slice(2,7);}
+  function loadAll(){
+    var all={},from=0,step=1000;
+    function page(){
+      return sb.from('docs').select('path,data').order('path').range(from,from+step-1).then(function(r){
+        if(r.error) throw r.error;
+        r.data.forEach(function(x){all[x.path]=x.data;});
+        if(r.data.length===step){from+=step;return page();}
+      });
+    }
+    return page().then(function(){store=all;notify();});
+  }
+  function fail(e){ return loadAll().catch(function(){}).then(function(){ throw e||new Error('write'); }); }
+  function docRef(path){
+    return {id:segs(path).pop(),path:path,
+      get:function(){return Promise.resolve(snapDoc(path));},
+      set:function(d){store[path]=cl(d);notify();return sb.from('docs').upsert({path:path,data:store[path]}).then(function(r){if(r.error) return fail(r.error);});},
+      update:function(d){if(store[path]===undefined) return Promise.reject({code:'invalid_argument'}); return docRef(path).set(Object.assign({},store[path],cl(d)));},
+      delete:function(){delete store[path];notify();return sb.from('docs').delete().eq('path',path).then(function(r){if(r.error) return fail(r.error);});},
+      collection:function(c){return collRef(path+'/'+c);}};
+  }
+  function collRef(path){
+    return {path:path,
+      doc:function(id){return docRef(path+'/'+(id||uid()));},
+      add:function(d){var r=docRef(path+'/'+uid());return r.set(d).then(function(){return r;});},
+      get:function(){return Promise.resolve(snapColl(path));},
+      onSnapshot:function(next){var f=function(){next(snapColl(path));};listeners.push(f);setTimeout(f,0);return function(){var i=listeners.indexOf(f);if(i>=0) listeners.splice(i,1);};}};
+  }
+  var db={doc:docRef,collection:collRef};
+  function refreshAdmin(){
+    if(!session){admin=false;return Promise.resolve();}
+    return sb.rpc('is_admin').then(function(r){admin=!r.error&&r.data===true;},function(){admin=false;});
+  }
+  function init(){
+    if(initP) return initP;
+    initP=sb.auth.getSession().then(function(r){session=(r.data&&r.data.session)||null;return refreshAdmin();});
+    return initP;
+  }
+  sb.auth.onAuthStateChange(function(ev,sess){
+    session=sess||null; initP=Promise.resolve(refreshAdmin());
+    initP.then(function(){ loadAll().catch(function(){}); authCbs.slice().forEach(function(f){try{f();}catch(e){}}); });
+  });
+  var user={
+    id:function(){return init().then(function(){return session?session.user.id:null;});},
+    canEdit:function(){return init().then(function(){return admin;});},
+    can:function(){return Promise.resolve(true);},
+    isOwner:function(){return init().then(function(){return admin;});},
+    profiles:function(ids){var o={};[].concat(ids).forEach(function(i){o[i]={id:i,name:'',isMe:!!(session&&session.user.id===i)};});return Promise.resolve(o);}
+  };
+  var assetsApi={upload:function(blob){
+    return init().then(function(){
+      if(!session) throw new Error('login');
+      var ext=(blob.type||'').indexOf('png')>=0?'png':'jpg',id=session.user.id+'/'+Date.now().toString(36)+'.'+ext;
+      return sb.storage.from('assets').upload(id,blob,{contentType:blob.type||'image/jpeg',upsert:false}).then(function(r){
+        if(r.error) throw r.error; return {id:id,url:C.url+'/storage/v1/object/public/assets/'+id};
+      });
+    });
+  }};
+  window.camaloBlob=function(id){return id?C.url+'/storage/v1/object/public/assets/'+id:'';};
+  window.claude={use:function(n){return Promise.resolve(n==='db'?db:(n==='user'?user:(n==='assets'?assetsApi:null)));}};
+  window.camaloIO={export:function(){var b=new Blob([JSON.stringify({version:2,store:store},null,1)],{type:'application/json'});var a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='camalo-datos.json';document.body.append(a);a.click();a.remove();}};
+  window.camaloAuth={remote:true,
+    signedIn:function(){return !!session;},
+    email:function(){return session?session.user.email:'';},
+    sendCode:function(email){return sb.auth.signInWithOtp({email:email,options:{shouldCreateUser:true}}).then(function(r){if(r.error) throw r.error;});},
+    verify:function(email,code){return sb.auth.verifyOtp({email:email,token:code,type:'email'}).then(function(r){if(r.error) throw r.error; session=r.data.session; return refreshAdmin();});},
+    signOut:function(){return sb.auth.signOut();},
+    onChange:function(f){authCbs.push(f);}};
+  loadAll().then(function(){
+    sb.channel('docs-live').on('postgres_changes',{event:'*',schema:'public',table:'docs'},function(p){
+      if(p.eventType==='DELETE'){ if(p.old&&p.old.path) delete store[p.old.path]; }
+      else if(p.new){ store[p.new.path]=p.new.data; }
+      notify();
+    }).subscribe();
+  }).catch(function(){ window.camaloRemoteFail=true; });
+  document.addEventListener('visibilitychange',function(){ if(!document.hidden) loadAll().catch(function(){}); });
 })();
 </script>
 <script>
@@ -798,7 +894,7 @@ function render(){
 }
 function renderLanding(){
   var n=document.getElementById('landing-note');
-  n.textContent=!state.dbOk?'Abrí esta página con tu cuenta de Claude para ver y sumar emprendimientos.':'';
+  n.textContent=!state.dbOk?'No se pudieron cargar los datos. Revisá tu conexión y recargá.':'';
 }
 function isDesk(){return window.innerWidth>=901;}
 function searchOn(){return (state.applied&&state.stage==='map')||(isDesk()&&searchHas());}
@@ -881,6 +977,7 @@ function openMenu(){
   var box=h('div',{id:'menupop',class:'menupop',role:'menu'}),io=window.camaloIO,mine=myEmp();
   function it(txt,fn){box.append(h('button',{type:'button',role:'menuitem',onclick:function(){closeMenu();fn();}},txt));}
   it('Inicio',goHome);
+  if(remoteOn()){ if(window.camaloAuth.signedIn()) it('Cerrar sesión ('+window.camaloAuth.email()+')',function(){window.camaloAuth.signOut().then(function(){return refreshIdentity();}).then(function(){goHome();});}); else it('Ingresar',function(){authModal(function(){render();});}); }
   it('Ver el recorrido de bienvenida',showOnboarding);
   if(state.dbOk&&state.canWrite!==false){
     if(mine) it('Mi nodo',openNodo);
@@ -892,7 +989,7 @@ function openMenu(){
     var fi=h('input',{type:'file',accept:'application/json',class:'io','aria-label':'Importar datos'});
     fi.addEventListener('change',function(){if(fi.files&&fi.files[0]) io.import(fi.files[0]);});
     box.append(fi);
-    it('Exportar datos',io.export); it('Importar datos',function(){fi.click();}); it('Restablecer ejemplos',io.reset);
+    if(state.isAdmin||!remoteOn()) it('Exportar datos',io.export); if(io.import) it('Importar datos',function(){fi.click();}); if(io.reset) it('Restablecer ejemplos',io.reset);
   }
   document.getElementById('app').append(box);
 }
@@ -1392,6 +1489,7 @@ function nodoIcon(lv,state){
   return '<svg viewBox="0 0 64 64" aria-hidden="true">'+a[lv]+'</svg>';
 }
 function openNodo(){
+  if(remoteOn()&&!state.myId){ensureAuth(function(){openNodo();});return;}
   if(!myEmp()){ if(state.dbOk&&state.canWrite!==false) startEmp(null); return; }
   state.preview=null; state.sel=null; state.mode=null; state.draft=null; state.placeSheet=false;
   state.page={name:'nodo',id:state.myId,from:'home'}; render();
@@ -1467,6 +1565,7 @@ function pageResenas(id,e){
   if(cnt) $panel.append(h('p',{class:'sub',style:'text-align:center'},'Promedio '+(Math.round(sum/cnt*10)/10)+' de 5 · '+cnt+(cnt===1?' reseña':' reseñas')));
   $panel.append(list);
   if(state.myId&&state.myId!==id&&state.canWrite!==false) $panel.append(resenaForm(id,e));
+  else if(remoteOn()&&!state.myId) $panel.append(h('button',{type:'button',class:'btn sm',onclick:function(){ensureAuth(function(){render();});}},'Ingresá para dejar una reseña'));
 }
 function resenaForm(id,e){
   var mia=state.resenas.filter(function(r){return r.d.autor===state.myId;})[0],md=mia?mia.d:{},est=md.estrellas||0;
@@ -1749,6 +1848,7 @@ function resizeToBlob(file,max){
   });
 }
 function startEmp(id){
+  if(remoteOn()&&!state.myId){ensureAuth(function(){startEmp(id);});return;}
   state.view='formEmp'; state.sel=id?{kind:'emp',id:id}:null; state.confirmDel=false;
   var base=id&&state.emps.get(id);
   state.draft=base?clone(base):fill({nombre:'',rubro:'pintura'});
@@ -1871,6 +1971,7 @@ function buildEmpForm(){
   updateLocStatus();
 }
 function startLugar(id,preset){
+  if(remoteOn()&&!state.myId){ensureAuth(function(){startLugar(id,preset);});return;}
   var isId=typeof id==='string'; state.view='formLugar'; state.confirmDel=false;
   var base=isId&&state.lugs.get(id);
   state.draft=base?clone(base):{nombre:'',tipo:'feria',tipos:['feria'],estado:'presente',descripcion:'',canal:'',rubroProv:''};
@@ -1959,7 +2060,7 @@ function onbKey(ev){var tr=document.querySelector('#onb .onb-track'); if(!tr) re
 function maybeOnboarding(){ if(!onbWasSeen()&&state.view==='main') showOnboarding(); }
 function onbFinish(act){
   onbMark(); closeOnb();
-  if(act==='new'){ if(state.dbOk&&state.canWrite!==false&&(state.myId||state.isAdmin)) startEmp(myEmp()?state.myId:null); }
+  if(act==='new'){ if(state.dbOk&&state.canWrite!==false&&(state.myId||state.isAdmin||remoteOn())) startEmp(myEmp()?state.myId:null); }
   else goHome();
 }
 function showOnboarding(){
@@ -1984,9 +2085,58 @@ function showOnboarding(){
   var ov=h('div',{id:'onb',class:'onb',role:'dialog','aria-modal':'true','aria-label':'Recorrido de bienvenida'},h('div',{class:'onb-card'},skip,track,h('div',{class:'onb-foot'},dots,next)));
   document.body.append(ov); upd(); document.addEventListener('keydown',onbKey); next.focus();
 }
+
+/* ---------- ingreso con código por email ---------- */
+function refreshIdentity(){
+  if(!user) return Promise.resolve();
+  return Promise.all([user.id(),user.canEdit()]).then(function(u){state.myId=u[0];state.isAdmin=!!u[1];});
+}
+function remoteOn(){return !!(window.camaloAuth&&window.camaloAuth.remote);}
+function ensureAuth(cb){
+  if(!remoteOn()||window.camaloAuth.signedIn()){ if(!state.myId&&remoteOn()) refreshIdentity().then(cb); else cb(); return; }
+  authModal(cb);
+}
+function authModal(then){
+  var A=window.camaloAuth,ov,email='';
+  function close(){ if(ov&&ov.parentNode) ov.remove(); }
+  function step1(msg){
+    var inp=h('input',{type:'email',placeholder:'tu@email.com',autocomplete:'email',inputmode:'email','aria-label':'Tu email'}); inp.value=email;
+    var err=h('p',{class:'sub',style:'color:var(--bad)',hidden:!msg},msg||'');
+    var go=h('button',{type:'button',class:'btn primary',style:'justify-content:center'},'Enviarme el código');
+    function send(){
+      var v=inp.value.trim(); if(!/^\S+@\S+\.\S+$/.test(v)){err.hidden=false;err.textContent='Revisá el email.';return;}
+      email=v; go.disabled=true; go.textContent='Enviando…';
+      A.sendCode(v).then(function(){step2();}).catch(function(){go.disabled=false;go.textContent='Enviarme el código';err.hidden=false;err.textContent='No pudimos enviar el código. Probá de nuevo en unos minutos.';});
+    }
+    go.addEventListener('click',send); inp.addEventListener('keydown',function(e){if(e.key==='Enter') send();});
+    box.replaceChildren(h('h3',{class:'pop-t'},'Ingresá a Camalo'),h('p',{class:'sub'},'Te mandamos un código a tu email. Sin contraseñas.'),inp,err,go);
+    setTimeout(function(){inp.focus();},50);
+  }
+  function step2(msg){
+    var inp=h('input',{type:'text',inputmode:'numeric',autocomplete:'one-time-code',placeholder:'Código',maxlength:'8','aria-label':'Código de 6 a 8 dígitos',style:'font-size:24px;letter-spacing:.2em;text-align:center'});
+    var err=h('p',{class:'sub',style:'color:var(--bad)',hidden:!msg},msg||'');
+    var go=h('button',{type:'button',class:'btn primary',style:'justify-content:center'},'Ingresar');
+    var back=h('button',{type:'button',class:'back'},'Cambiar email');
+    function ok(){
+      var c=inp.value.replace(/\s+/g,''); if(c.length<6){err.hidden=false;err.textContent='Ingresá el código que te llegó.';return;}
+      go.disabled=true;
+      A.verify(email,c).then(function(){return refreshIdentity();}).then(function(){close();render(); if(then) then();})
+        .catch(function(){go.disabled=false;err.hidden=false;err.textContent='Ese código no es válido o venció. Pedí uno nuevo.';});
+    }
+    go.addEventListener('click',ok); inp.addEventListener('keydown',function(e){if(e.key==='Enter') ok();}); back.addEventListener('click',function(){step1();});
+    box.replaceChildren(h('h3',{class:'pop-t'},'Revisá tu email'),h('p',{class:'sub'},'Te mandamos un código a '+email+'. Puede tardar un minuto; mirá también en spam.'),inp,err,go,back);
+    setTimeout(function(){inp.focus();},50);
+  }
+  var box=h('div',{class:'pop',role:'dialog','aria-modal':'true'});
+  ov=h('div',{class:'pop-ov'},box); box.prepend(h('button',{type:'button',class:'pop-x','aria-label':'Cerrar',onclick:close},'×'));
+  var inner=box; ov.addEventListener('click',function(e){if(e.target===ov) close();});
+  var _rep=box.replaceChildren.bind(box);
+  box.replaceChildren=function(){ var kids=Array.prototype.slice.call(arguments); _rep.apply(null,[h('button',{type:'button',class:'pop-x','aria-label':'Cerrar',onclick:close},'×')].concat(kids)); };
+  document.body.append(ov); step1();
+}
 function enter(noOnb){state.view='main';state.stage='home';state.nav='busqueda';try{sessionStorage.setItem('camalo-in','1');}catch(x){}render(); if(noOnb!==true) maybeOnboarding();}
 document.getElementById('go-in').addEventListener('click',function(){enter();});
-document.getElementById('go-new').addEventListener('click',function(){onbMark();enter(true); if(state.dbOk&&(state.myId||state.isAdmin)&&state.canWrite!==false) startEmp(myEmp()?state.myId:null);});
+document.getElementById('go-new').addEventListener('click',function(){onbMark();enter(true); if(state.dbOk&&(state.myId||state.isAdmin||remoteOn())&&state.canWrite!==false) startEmp(myEmp()?state.myId:null);});
 document.getElementById('brand').addEventListener('click',goHome);
 
 function boot(){
@@ -1999,6 +2149,7 @@ function boot(){
     var jobs=user?[user.id(),user.canEdit(),user.can('data.write')]:[null,false,null];
     return Promise.all(jobs).then(function(u){
       state.myId=u[0]; state.isAdmin=!!u[1]; state.canWrite=u[2];
+      if(window.camaloAuth&&window.camaloAuth.onChange) window.camaloAuth.onChange(function(){refreshIdentity().then(function(){render();});});
       if(dict){
         dict.onFinal(function(e){var t=state.dictTarget; if(t&&document.contains(t)){t.value=t.value?t.value+e.text:e.text.replace(/^\s+/,''); t.dispatchEvent(new Event('input'));}});
         dict.onState(function(e){ if(state.micBtn) state.micBtn.setAttribute('data-on',String(e.state==='listening'||e.state==='starting')); });
